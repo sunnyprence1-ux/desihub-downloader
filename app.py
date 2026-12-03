@@ -1590,6 +1590,10 @@ def api_tg_send_code():
             state["tg_phone_hash"] = phone_hash
         push_log(f"📱 Code sent to {phone}", "ok")
         return jsonify({"ok": True})
+    except TimeoutError:
+        msg = "Telegram connection timed out from this server. Check its outbound connection to Telegram before requesting another code."
+        push_log(f"❌ Send code error: {msg}", "error")
+        return jsonify(error=msg), 504
     except Exception as e:
         msg = str(e)
         # Friendly messages for common errors
