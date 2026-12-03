@@ -52,6 +52,7 @@ def save_seen(seen: set):
 
 TOPIC_TITLE_LIMIT = 128
 TOPIC_NUMBER = re.compile(r"^([0-9]{3,})\. ")
+TOPIC_NUMBER_SUFFIX = re.compile(r" · ([0-9]{3,})$")
 TOPIC_DECORATIONS = re.compile(
     r"[#*0-9]\ufe0f?\u20e3|"
     r"[\U0001f1e6-\U0001f1ff\U0001f300-\U0001faff"
@@ -318,15 +319,18 @@ async def _telegram_topic_exists(group_id: int, title: str, album_id: str = "") 
     client, peer = await _forum_peer(group_id)
     title = telegram_topic_title(title)
     async for topic in _forum_topics(client, peer, album_id or title[:64].rstrip()):
+        original = topic.title
+        number = TOPIC_NUMBER_SUFFIX.search(original) or TOPIC_NUMBER.match(original)
+        topic_title = original
+        if number:
+            topic_title = original[:number.start()] + original[number.end():]
         if album_id:
-            if topic.title.endswith(f" [{album_id}]"):
+            if topic_title.endswith(f" [{album_id}]"):
                 return True
             continue
-        number = TOPIC_NUMBER.match(topic.title)
-        prefix_len = number.end() if number else 0
-        existing = telegram_topic_title(topic.title[prefix_len:]).casefold()
-        expected = telegram_topic_title(title, limit=TOPIC_TITLE_LIMIT - prefix_len).casefold()
-        if existing == expected or telegram_topic_title(topic.title).casefold() == title.casefold():
+        existing = telegram_topic_title(topic_title).casefold()
+        expected = telegram_topic_title(title, limit=TOPIC_TITLE_LIMIT - (len(original) - len(topic_title))).casefold()
+        if existing == expected or telegram_topic_title(original).casefold() == title.casefold():
             return True
     return False
 
@@ -339,13 +343,13 @@ async def _create_forum_topic(group_id: int, title: str, album_id: str = "") -> 
     if group_id not in last_topic_number:
         highest = 0
         async for topic in _forum_topics(client, peer):
-            match = TOPIC_NUMBER.match(topic.title)
+            match = TOPIC_NUMBER_SUFFIX.search(topic.title) or TOPIC_NUMBER.match(topic.title)
             if match:
                 highest = max(highest, int(match[1]))
         last_topic_number[group_id] = highest
     number = last_topic_number[group_id] + 1
-    prefix = f"{number:03d}. "
-    topic_title = prefix + telegram_topic_title(title, album_id, TOPIC_TITLE_LIMIT - len(prefix))
+    suffix = f" · {number:03d}"
+    topic_title = telegram_topic_title(title, album_id, TOPIC_TITLE_LIMIT - len(suffix)) + suffix
     await _tg_rate_limit()
     result = await client(CreateForumTopicRequest(
         peer=peer,
@@ -434,7 +438,7 @@ async def _upload_files_to_topic(group_id: int, topic_msg_id: int,
     - Messages are spaced globally; FloodWait is slept through and retried
     """
     from telethon.errors import FloodError
-    from telethon.tl.types import DocumentAttributeVideo
+    from telethon.tl.types import DocumentAttributeVideo, InputMediaUploadedPhoto
 
     client, _ = get_client()
     if not client.is_connected():
@@ -564,7 +568,10 @@ async def _upload_files_to_topic(group_id: int, topic_msg_id: int,
         name = it["path"].name
         src = handle if handle is not None else str(it["path"])
         kwargs = dict(caption=caption or "", reply_to=topic_msg_id)
-        if it["force_doc"]:
+        if it["photo"]:
+            if handle is not None:
+                src = InputMediaUploadedPhoto(file=handle)
+        elif it["force_doc"]:
             kwargs["force_document"] = True
         elif it["video"]:
             kwargs.update(
@@ -618,7 +625,8 @@ async def _upload_files_to_topic(group_id: int, topic_msg_id: int,
             await _tg_rate_limit()
             await _with_flood_retry(
                 lambda: client.send_file(
-                    entity, handles, caption=None, reply_to=topic_msg_id),
+                    entity, [InputMediaUploadedPhoto(file=handle) for handle in handles],
+                    caption=None, reply_to=topic_msg_id),
                 f"album {start}-{end}")
             push_log(f"  ✅ Album uploaded: {len(batch)} photos", "ok")
             return
