@@ -1448,6 +1448,10 @@ def api_start():
             return jsonify(error="Enable Images to scrape PornPics photos"), 400
     tg_enabled = bool(data.get("tg_enabled"))
     auto_mode = bool(data.get("auto"))
+    workers = data.get("workers", 1) if auto_mode else 1
+    if type(workers) is not int or not 1 <= workers <= 4:
+        return jsonify(error="Choose between 1 and 4 Auto workers"), 400
+    workers = min(workers, len(sites))
     title_routing = bool(data.get("title_routing"))
     if title_routing and not (auto_mode and tg_enabled):
         return jsonify(error="Title routing requires Auto mode and Telegram uploads"), 400
@@ -1485,30 +1489,49 @@ def api_start():
                 if not gid:
                     return jsonify(error=f"Select a Telegram group for {site}"), 400
                 groups[site], group_names[gid] = gid, name or str(gid)
-        elif not tg_enabled and any(job["running"] and not job["tg_enabled"] and job["output_dir"] == output_dir for job in jobs.values()):
+        elif not tg_enabled and any(
+            job["running"] and not job["tg_enabled"] and job["output_root"] == output_dir
+            for job in jobs.values()
+        ):
             return jsonify(error="Choose a different output folder for another local scraper"), 400
-        job = {
-            "id": next_job_id, "sites": sites, "groups": groups, "group_names": group_names,
+        settings = {
             "pornpics_topic": pornpics_topic,
             "mmstown_forum": data.get("mmstown_forum", ""),
             "dropmms_forum": data.get("dropmms_forum", ""),
-            "output_dir": output_dir, "from_page": from_page, "to_page": to_page,
+            "output_root": output_dir, "from_page": from_page, "to_page": to_page,
             "want_image": data.get("images", True), "want_video": data.get("videos", True),
             "tg_enabled": tg_enabled, "auto_mode": auto_mode, "title_routing": title_routing,
             "routing_group_ids": routing_group_ids,
-            "seen": set() if tg_enabled else set(state["seen"]),
-            "running": True, "stop_flag": False, "done": [], "queue": [],
-            "fetched_urls": [], "current": None,
         }
         completed = [job_id for job_id, saved in jobs.items() if not saved["running"]]
         for job_id in completed[:-19]:
             del jobs[job_id]
-        jobs[next_job_id] = job
-        next_job_id += 1
-    threading.Thread(target=run_job, args=(job,), daemon=True).start()
-    push_log(f"🚀 Started scraper {job['id']}", "ok")
+        new_jobs = []
+        for index in range(workers):
+            assigned = sites[index::workers]
+            destinations = {site: groups[site] for site in assigned if site in groups}
+            names = group_names.copy() if title_routing else {
+                gid: group_names[gid] for gid in destinations.values()
+            }
+            worker_output = output_dir
+            if workers > 1 and not tg_enabled:
+                worker_output = str(Path(output_dir, "auto-" + "-".join(assigned)))
+            job = {
+                **settings, "id": next_job_id, "sites": assigned, "groups": destinations,
+                "group_names": names, "output_dir": worker_output,
+                "seen": set() if tg_enabled else set(state["seen"]),
+                "running": True, "stop_flag": False, "done": [], "queue": [],
+                "fetched_urls": [], "current": None,
+            }
+            jobs[next_job_id] = job
+            new_jobs.append(job)
+            next_job_id += 1
+    for job in new_jobs:
+        threading.Thread(target=run_job, args=(job,), daemon=True).start()
+        push_log(f"🚀 Started scraper {job['id']}", "ok")
     push_status()
-    return jsonify(ok=True, job_id=job["id"])
+    job_ids = [job["id"] for job in new_jobs]
+    return jsonify(ok=True, job_id=job_ids[0], job_ids=job_ids)
 
 
 @app.route("/api/stop", methods=["POST"])
@@ -1934,6 +1957,18 @@ summary{min-height:44px;padding:10px 0;font-weight:600;cursor:pointer}
           <div><label for="fromP">From page</label><input type="number" id="fromP" value="1" min="1" max="50"></div>
           <div><label for="toP">To page</label><input type="number" id="toP" value="20" min="1" max="50"></div>
         </div>
+        <div id="workerSettings" class="page-grid" hidden>
+          <div>
+            <label for="autoWorkers">Parallel scrapers</label>
+            <select id="autoWorkers" aria-describedby="workerHint">
+              <option value="1">1 scraper</option>
+              <option value="2">2 scrapers</option>
+              <option value="3">3 scrapers</option>
+              <option value="4">4 scrapers</option>
+            </select>
+            <p id="workerHint" class="field-hint">Each scraper gets different sources.</p>
+          </div>
+        </div>
       </fieldset>
 
       <fieldset>
@@ -2270,6 +2305,7 @@ async function api(path, body) {
 function syncScraperFields() {
   const auto = $('chkAuto').checked;
   $('pageSettings').hidden = auto;
+  $('workerSettings').hidden = !auto;
   for (const id of ['fromP', 'toP']) $(id).disabled = auto;
   $('mmstownSettings').hidden = !$('chkM').checked;
   $('dropmmsSettings').hidden = !$('chkR').checked;
@@ -2350,7 +2386,8 @@ async function startScraper() {
   showRunFeedback('');
   try {
     const d = await api('/api/start', {
-      auto, sites, pornpics_topic: $('pornpicsTopic').value, mmstown_forum: $('mmstownForum').value,
+      auto, sites, workers: +$('autoWorkers').value,
+      pornpics_topic: $('pornpicsTopic').value, mmstown_forum: $('mmstownForum').value,
       dropmms_forum: $('dropmmsForum').value, from_page: from, to_page: to,
       output: $('outDir').value.trim(), images: $('chkImg').checked,
       videos: $('chkVid').checked, tg_enabled: tgOn,
@@ -2358,6 +2395,7 @@ async function startScraper() {
       routing_group_ids: titleRouting ? routingGroupIds : [],
     });
     if (d.error) showRunFeedback(d.error, true);
+    else if (d.job_ids.length > 1) showRunFeedback(`Started ${d.job_ids.length} scrapers.`);
     else showRunFeedback(`Scraper ${d.job_id} started.`);
   } catch {
     showRunFeedback('Could not reach the scraper. Try again.', true);
