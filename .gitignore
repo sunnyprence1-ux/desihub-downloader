@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Secrets / local config
+tg_config.json
+*.session
+*.session-journal
+
+# User data / downloads
+downloads/
+test_downloads/
+test_mmstown/
+seen_urls.json
+uploaded_urls.json
+uploaded_titles.json
+
+# Logs / temp
+*.log
+.DS_Store
