@@ -4,7 +4,7 @@ app.py — Desihub & MMSTown Downloader + Telegram Uploader
 - Crawls desihub.sh / mmstown.com pages automatically
 - Uploads downloaded media to a Telegram group as forum topics
 - Uses real Telegram user account (Telethon) — no bot limits
-Run: python3 app.py  →  open http://localhost:5000
+Run: python3 app.py  →  open http://localhost:5001
 """
 
 import asyncio
@@ -2607,6 +2607,6 @@ def index():
 if __name__ == "__main__":
     print("=" * 56)
     print("  Desihub & MMSTown → Telegram Uploader  v4")
-    print("  Open: http://localhost:5000")
+    print("  Open: http://localhost:5001")
     print("=" * 56)
-    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
+    app.run(host="0.0.0.0", port=5001, debug=False, threaded=True)

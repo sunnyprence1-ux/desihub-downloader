@@ -13,5 +13,5 @@ if [ ! -x "$venv_dir/bin/python" ]; then
 fi
 export PATH="$(cd "$venv_dir/bin" && pwd):$PATH"
 echo "Starting Desihub & MMSTown Downloader..."
-echo "Open in browser: http://localhost:5000"
+echo "Open in browser: http://localhost:5001"
 exec "$venv_dir/bin/python" app.py
