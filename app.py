@@ -166,15 +166,31 @@ tg_thread.start()
 
 tg_client = None   # set after login
 _tg_rate_lock = asyncio.Lock()
-_tg_last_msg = [0.0]   # monotonic time of the last Telegram message sent
+_tg_next_request = 0.0
 
-async def _tg_rate_limit():
-    """Keep media messages spaced out to avoid Telegram flood limits."""
+
+async def _tg_scraper_call(factory, label, *, publish=False):
+    """Coordinate scraper requests and honor flood waits across all workers."""
+    from telethon.errors import FloodPremiumWaitError, FloodWaitError, SlowModeWaitError
+
+    global _tg_next_request
     async with _tg_rate_lock:
-        wait = TG_MSG_INTERVAL - (time.monotonic() - _tg_last_msg[0])
-        if wait > 0:
-            await asyncio.sleep(wait)
-        _tg_last_msg[0] = time.monotonic()
+        for attempt in range(4):
+            delay = _tg_next_request - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            try:
+                return await factory()
+            except (FloodWaitError, FloodPremiumWaitError, SlowModeWaitError) as error:
+                seconds = max(1, int(error.seconds)) + 1
+                _tg_next_request = time.monotonic() + seconds
+                push_log(f"  ⏳ Telegram wait for {label}: {seconds}s", "warn")
+                if attempt == 3:
+                    raise
+            finally:
+                if publish:
+                    _tg_next_request = max(_tg_next_request, time.monotonic() + TG_MSG_INTERVAL)
+
 
 def tg_run(coro, timeout=120):
     """Run an async coroutine in the Telegram event loop synchronously."""
@@ -195,7 +211,7 @@ def get_client():
         return None, "API credentials not configured"
     if tg_client is None:
         tg_client = TelegramClient(SESSION_FILE, int(api_id), api_hash,
-                                   loop=tg_loop, flood_sleep_threshold=3600)
+                                   loop=tg_loop, flood_sleep_threshold=0)
     return tg_client, None
 
 # ─── Telegram helpers ─────────────────────────────────────────────────────────
@@ -281,7 +297,10 @@ async def _forum_peer(group_id):
         raise RuntimeError(error)
     if not client.is_connected():
         await client.connect()
-    return client, await client.get_input_entity(PeerChannel(group_id))
+    peer = await _tg_scraper_call(
+        lambda: client.get_input_entity(PeerChannel(group_id)), "group lookup",
+    )
+    return client, peer
 
 
 async def _forum_topics(client, peer, query=None):
@@ -291,10 +310,11 @@ async def _forum_topics(client, peer, query=None):
     offset_id = offset_topic = 0
     seen = set()
     while True:
-        result = await client(GetForumTopicsRequest(
+        request = GetForumTopicsRequest(
             peer=peer, q=query, offset_date=offset_date,
             offset_id=offset_id, offset_topic=offset_topic, limit=100,
-        ))
+        )
+        result = await _tg_scraper_call(lambda: client(request), "topic lookup")
         topics = [topic for topic in result.topics if hasattr(topic, "title")]
         for topic in topics:
             if topic.id not in seen:
@@ -350,12 +370,8 @@ async def _create_forum_topic(group_id: int, title: str, album_id: str = "") -> 
     number = last_topic_number[group_id] + 1
     suffix = f" · {number:03d}"
     topic_title = telegram_topic_title(title, album_id, TOPIC_TITLE_LIMIT - len(suffix)) + suffix
-    await _tg_rate_limit()
-    result = await client(CreateForumTopicRequest(
-        peer=peer,
-        title=topic_title,
-        icon_color=0x6FB9F0,
-    ))
+    request = CreateForumTopicRequest(peer=peer, title=topic_title, icon_color=0x6FB9F0)
+    result = await _tg_scraper_call(lambda: client(request), "topic creation", publish=True)
     last_topic_number[group_id] = number
     # The topic ID is the message ID of the first message in the topic
     for update in getattr(result, "updates", []):
@@ -429,78 +445,67 @@ def _make_video_thumb(path: Path, thumb: Path) -> bool:
         return False
 
 
+PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".bmp"}
+
+
+def _prepare_telegram_photo(source: Path, destination: Path):
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
+    try:
+        image = Image.open(source)
+    except UnidentifiedImageError:
+        # Older Pillow builds may need FFmpeg to read formats such as AVIF.
+        result = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(source), "-frames:v", "1",
+             str(destination)],
+            capture_output=True, timeout=60,
+        )
+        if result.returncode:
+            raise ValueError(f"Could not decode photo {source.name}")
+        image = Image.open(destination)
+    with image:
+        photo = ImageOps.exif_transpose(image).convert("RGBA")
+        photo.thumbnail((2560, 2560), Image.Resampling.LANCZOS)
+        width, height = photo.size
+        canvas = Image.new("RGB", (max(width, (height + 18) // 19),
+                                   max(height, (width + 18) // 19)), "white")
+        canvas.paste(photo, ((canvas.width - width) // 2, (canvas.height - height) // 2),
+                     photo.getchannel("A"))
+    canvas.save(destination, "JPEG", quality=90, optimize=True)
+
+
 async def _upload_files_to_topic(group_id: int, topic_msg_id: int,
                                   files: list, caption: str = ""):
-    """Upload files to a forum topic as fast as safely possible.
+    with tempfile.TemporaryDirectory(prefix="tgphotos-") as directory:
+        await _upload_topic_media(group_id, topic_msg_id, files, caption, Path(directory))
 
-    - Photos are batched into albums (up to 10 per Telegram message)
-    - Videos are uploaded with 512 KB parts and real stream metadata
-    - Messages are spaced globally; FloodWait is slept through and retried
-    """
-    from telethon.errors import FloodError
+
+async def _upload_topic_media(group_id, topic_msg_id, files, caption, photo_dir):
     from telethon.tl.types import DocumentAttributeVideo, InputMediaUploadedPhoto
 
-    client, _ = get_client()
+    client, error = get_client()
+    if error:
+        raise RuntimeError(error)
     if not client.is_connected():
         await client.connect()
-    entity = await client.get_entity(group_id)
+    entity = await _tg_scraper_call(lambda: client.get_entity(group_id), "group lookup")
 
-    # ── Prepare every file first: WebP → JPEG, video metadata + thumbnails ──
     items = []
     for fpath in files:
         p = Path(fpath)
-        if not p.exists() or p.stat().st_size == 0:
-            continue
+        if not p.is_file() or not p.stat().st_size:
+            raise ValueError(f"Missing or empty Telegram media: {p.name}")
+        is_photo = p.suffix.lower() in PHOTO_EXTS
         upload_path = p
-        force_doc = False
-        # Telegram treats .webp as stickers and cannot process AVIF, so convert
-        # any non-Telegram-friendly image (webp/avif/unknown/cmyk) to a clean JPEG.
-        suffix = p.suffix.lower()
-        needs_convert = suffix in (".webp", ".avif")
-        if not needs_convert and suffix in (".jpg", ".jpeg"):
-            try:
-                from PIL import Image
-                with Image.open(p) as im:
-                    if getattr(im, "format", None) != "JPEG" or im.mode not in ("RGB", "L"):
-                        needs_convert = True
-            except Exception:
-                needs_convert = True
-
-        if needs_convert:
-            jpg_path = p.with_suffix(".jpg")
-            # Avoid ffmpeg reading and writing the same file at once.
-            tmp_out = jpg_path if jpg_path != p else p.with_name(p.stem + "_conv.jpg")
-            converted = False
-            err_detail = None
-            try:
-                r = subprocess.run(
-                    ["ffmpeg", "-y", "-v", "error", "-i", str(p),
-                     "-frames:v", "1", "-q:v", "2", str(tmp_out)],
-                    capture_output=True, text=True, timeout=60,
-                )
-                converted = (r.returncode == 0 and tmp_out.exists()
-                             and tmp_out.stat().st_size > 0)
-                if not converted:
-                    detail = (r.stderr or "unknown ffmpeg error").strip().splitlines()[-1:]
-                    raise RuntimeError(" ".join(detail) or "ffmpeg conversion failed")
-                if tmp_out != jpg_path:
-                    os.replace(tmp_out, jpg_path)
-            except Exception as ff_err:
-                try:
-                    tmp_out.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                push_log(f"  ⚠ Image convert failed ({ff_err}), sending as file", "warn")
-                force_doc = True
-            if converted:
-                upload_path = jpg_path
-                push_log(f"  🔄 Converted {p.name} → {jpg_path.name} (full-res photo)", "info")
+        if is_photo:
+            upload_path = photo_dir / f"{len(items):03d}-{p.stem}.jpg"
+            await asyncio.to_thread(_prepare_telegram_photo, p, upload_path)
 
         # Real video metadata (duration/size) + thumbnail so Telegram treats it
         # as a native streamable video instead of a file needing full download.
         attributes = None
         thumb = None
-        is_video = upload_path.suffix.lower() in VIDEO_EXTS and not force_doc
+        is_video = not is_photo and upload_path.suffix.lower() in VIDEO_EXTS
         if is_video:
             meta = _probe_video(upload_path)
             if meta:
@@ -508,9 +513,7 @@ async def _upload_files_to_topic(group_id: int, topic_msg_id: int,
                     duration=meta["duration"], w=meta["w"], h=meta["h"],
                     supports_streaming=True,
                 )]
-                fd, tmp_thumb = tempfile.mkstemp(prefix="tgthumb_", suffix=".jpg")
-                os.close(fd)
-                thumb = Path(tmp_thumb)
+                thumb = photo_dir / f"video-thumb-{len(items):03d}.jpg"
                 if _make_video_thumb(upload_path, thumb):
                     push_log(f"  🎞 Video meta: {meta['w']}x{meta['h']}, {meta['duration']}s (streamable)", "info")
                 else:
@@ -519,11 +522,9 @@ async def _upload_files_to_topic(group_id: int, topic_msg_id: int,
             else:
                 push_log("  ⚠ Could not read video metadata (ffprobe missing/bad file)", "warn")
 
-        is_photo = (not force_doc and not is_video
-                    and upload_path.suffix.lower() in {".jpg", ".jpeg", ".png", ".gif"})
         items.append({
-            "path": upload_path, "force_doc": force_doc, "video": is_video,
-            "photo": is_photo, "attributes": attributes, "thumb": thumb,
+            "path": upload_path, "video": is_video, "photo": is_photo,
+            "attributes": attributes, "thumb": thumb,
         })
 
     total = len(items)
@@ -545,107 +546,39 @@ async def _upload_files_to_topic(group_id: int, topic_msg_id: int,
                     push_log(f"     ⏳ {name}: {pct}% ({s_mb:.1f}/{t_mb:.1f} MB)", "download")
         return cb
 
-    async def _with_flood_retry(factory, label, attempts=5):
-        for _ in range(attempts):
-            try:
-                return await factory()
-            except FloodError as e:
-                wait = int(getattr(e, "seconds", 30) or 30) + 2
-                push_log(f"  ⏳ Flood limit ({label}) — waiting {wait}s…", "warn")
-                await asyncio.sleep(wait)
-        raise RuntimeError(f"flood wait kept rejecting {label}")
-
     async def _upload(it):
-        # 512 KB parts are ~4x faster than Telethon's default 128 KB parts.
-        # (Parallel parts were tested and are slower — Telegram throttles them.)
-        return await _with_flood_retry(
+        return await _tg_scraper_call(
             lambda: client.upload_file(
                 str(it["path"]), part_size_kb=TG_PART_KB,
                 progress_callback=_progress_cb(it["path"].name)),
-            it["path"].name)
+            it["path"].name,
+        )
 
-    async def _send(it, handle=None):
+    async def _send_single(it, index):
         name = it["path"].name
-        src = handle if handle is not None else str(it["path"])
+        push_log(f"  📤 [{index}/{total}] {name}", "download")
+        handle = await _upload(it)
+        media = InputMediaUploadedPhoto(file=handle) if it["photo"] else handle
         kwargs = dict(caption=caption or "", reply_to=topic_msg_id)
-        if it["photo"]:
-            if handle is not None:
-                src = InputMediaUploadedPhoto(file=handle)
-        elif it["force_doc"]:
-            kwargs["force_document"] = True
-        elif it["video"]:
+        if it["video"]:
             kwargs.update(
                 attributes=it["attributes"],
                 thumb=str(it["thumb"]) if it["thumb"] else None,
                 supports_streaming=True,
             )
-        await _tg_rate_limit()
-        await _with_flood_retry(
-            lambda: client.send_file(entity, src, **kwargs), name)
-        push_progress("", 0, "")
+        await _tg_scraper_call(lambda: client.send_file(entity, media, **kwargs), name, publish=True)
         push_log(f"  ✅ Uploaded: {name}", "ok")
-
-    async def _send_single(it, idx):
-        name = it["path"].name
-        size_mb = it["path"].stat().st_size / (1024 * 1024)
-        push_log(f"  📤 [{idx}/{total}] {name} ({size_mb:.1f} MB)…", "download")
-        handle = None
-        try:
-            handle = await _upload(it)
-            push_progress("", 0, "")
-            await _send(it, handle)
-        except Exception as ex:
-            push_progress("", 0, "")
-            low = str(ex).lower()
-            if it["photo"]:   # any Telegram image-processing failure → send as document
-                push_log(f"  ⚠ Photo rejected ({ex}); sending {name} as file…", "warn")
-                try:
-                    await _tg_rate_limit()
-                    await _with_flood_retry(
-                        lambda: client.send_file(
-                            entity, handle or str(it["path"]),
-                            caption=caption or "", reply_to=topic_msg_id,
-                            force_document=True),
-                        name)
-                    push_log(f"  ✅ Uploaded as file: {name}", "ok")
-                except Exception as ex2:
-                    push_log(f"  ❌ Upload failed {name}: {ex2}", "error")
-            else:
-                push_log(f"  ❌ Upload failed {name}: {ex}", "error")
 
     async def _send_album(batch, start):
         end = start + len(batch) - 1
+        label = f"photo album {start}-{end}"
         push_log(f"  📤 Album [{start}-{end}/{total}]: {len(batch)} photos", "download")
-        handles = []
-        try:
-            # Upload each photo with 512 KB parts first, then send as one album
-            for it in batch:
-                handles.append(await _upload(it))
-            push_progress("", 0, "")
-            await _tg_rate_limit()
-            await _with_flood_retry(
-                lambda: client.send_file(
-                    entity, [InputMediaUploadedPhoto(file=handle) for handle in handles],
-                    caption=None, reply_to=topic_msg_id),
-                f"album {start}-{end}")
-            push_log(f"  ✅ Album uploaded: {len(batch)} photos", "ok")
-            return
-        except Exception as ex:
-            push_progress("", 0, "")
-            push_log(f"  ⚠ Album failed ({ex}); sending individually…", "warn")
-
-        # Fallback: reuse already-uploaded handles where possible
-        for k, it in enumerate(batch):
-            handle = handles[k] if k < len(handles) else None
-            if handle is not None:
-                try:
-                    await _send(it, handle)
-                    continue
-                except Exception as ex2:
-                    push_log(f"  ⚠ {it['path'].name} failed ({ex2}); retrying as single…", "warn")
-            await _send_single(it, start + k)
-            if k < len(batch) - 1:
-                await asyncio.sleep(TG_MSG_INTERVAL)
+        photos = [InputMediaUploadedPhoto(file=await _upload(it)) for it in batch]
+        await _tg_scraper_call(
+            lambda: client.send_file(entity, photos, reply_to=topic_msg_id),
+            label, publish=True,
+        )
+        push_log(f"  ✅ Album uploaded: {len(batch)} photos", "ok")
 
     try:
         i = 0
@@ -684,7 +617,7 @@ def tg_upload_post(post_dir: Path, title: str, group_id=None, album_id: str = ""
     push_log(f"📡 Creating Telegram topic: {title}", "info")
     topic_created = False
     try:
-        topic_id = tg_run(_create_forum_topic(group_id, title, album_id))
+        topic_id = tg_run(_create_forum_topic(group_id, title, album_id), timeout=None)
         if not topic_id:
             push_log("  ⚠ Could not create topic", "warn")
             return False, False
@@ -692,7 +625,7 @@ def tg_upload_post(post_dir: Path, title: str, group_id=None, album_id: str = ""
         push_log(f"  ✅ Topic created (id={topic_id})", "ok")
 
         # Collect all media files (skip .webp if converted .jpg already exists)
-        exts = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".webm", ".mov"}
+        exts = PHOTO_EXTS | VIDEO_EXTS
         files = sorted([
             f for f in post_dir.iterdir()
             if f.is_file() and f.suffix.lower() in exts
@@ -1240,7 +1173,7 @@ def run_scraper(job):
                     return
                 if not state["tg_logged_in"]:
                     raise RuntimeError("Telegram session is unavailable")
-                if tg_run(_telegram_topic_exists(gid, topic_title, album_id)):
+                if tg_run(_telegram_topic_exists(gid, topic_title, album_id), timeout=None):
                     status = "skipped"
                     push_log(f"  ⏭ Telegram topic already exists in {job['group_names'][gid]}: {topic_title}", "info")
             if job["stop_flag"]:
@@ -1411,7 +1344,9 @@ def post_site(url):
 def run_job(job):
     try:
         if job["title_routing"]:
-            groups, error = tg_run(_tg_get_groups())
+            groups, error = tg_run(
+                _tg_scraper_call(_tg_get_groups, "group discovery"), timeout=None,
+            )
             if error:
                 raise RuntimeError(error)
             selected = job["routing_group_ids"]
