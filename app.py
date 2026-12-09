@@ -704,6 +704,105 @@ def tg_upload_post(post_dir: Path, title: str, group_id=None, album_id: str = ""
         # If the topic was created, treat as handled so we don't create duplicates.
         return topic_created, False
 
+
+def tg_upload_post_streaming(post_dir: Path, title: str, download_fn, group_id=None, album_id: str = ""):
+    """Download a post while a background worker uploads completed files.
+
+    Downloaders write ``.part`` files and atomically rename them when complete,
+    so the uploader never reads a partially downloaded media file.
+    """
+    if group_id is None:
+        group_id = state.get("tg_group_id")
+    if not group_id or not state.get("tg_logged_in"):
+        return False, False
+    topic_created = False
+    upload_errors = []
+    downloaded_error = []
+    file_queue = queue.Queue()
+    media_exts = PHOTO_EXTS | VIDEO_EXTS
+    queued = set()
+
+    try:
+        push_log(f"📡 Creating Telegram topic: {title}", "info")
+        topic_id = tg_run(_create_forum_topic(group_id, title, album_id), timeout=None)
+        if not topic_id:
+            return False, False
+        topic_created = True
+        push_log(f"  ✅ Topic created (id={topic_id})", "ok")
+
+        def upload_worker():
+            while True:
+                item = file_queue.get()
+                if item is None:
+                    return
+                try:
+                    push_log(f"  📤 Uploading completed file: {item.name}", "download")
+                    tg_run(_upload_files_to_topic(group_id, topic_id, [str(item)]), timeout=None)
+                    push_log(f"  ✅ Uploaded: {item.name}", "ok")
+                except Exception as exc:
+                    upload_errors.append((item, exc))
+                    push_log(f"  ❌ Upload failed for {item.name}: {exc}", "error")
+
+        uploader = threading.Thread(target=upload_worker, name="telegram-uploader", daemon=True)
+        uploader.start()
+
+        def run_download():
+            try:
+                download_fn()
+            except Exception as exc:
+                downloaded_error.append(exc)
+
+        downloader = threading.Thread(target=run_download, name="media-downloader", daemon=True)
+        downloader.start()
+        stable = {}
+        last_activity = time.monotonic()
+        finished_seen = False
+        while True:
+            alive = downloader.is_alive()
+            if not alive and not finished_seen:
+                # Give the final atomic renames a grace window after the
+                # downloader thread exits, then enqueue their stable files.
+                finished_seen = True
+                last_activity = time.monotonic()
+            if not alive and time.monotonic() - last_activity >= 1.5:
+                break
+            found = False
+            if post_dir.exists():
+                for path in post_dir.rglob("*"):
+                    if not path.is_file() or path.suffix.lower() not in media_exts:
+                        continue
+                    key = str(path)
+                    if key in queued:
+                        continue
+                    size = path.stat().st_size
+                    previous = stable.get(key)
+                    now = time.monotonic()
+                    if previous and previous[0] == size and now - previous[1] >= 0.8 and size:
+                        queued.add(key)
+                        file_queue.put(path)
+                        last_activity = now
+                        found = True
+                    else:
+                        stable[key] = (size, now if not previous or previous[0] != size else previous[1])
+            if found:
+                stable = {key: value for key, value in stable.items() if key in queued or Path(key).exists()}
+            time.sleep(0.35)
+        downloader.join()
+        file_queue.put(None)
+        uploader.join()
+
+        if downloaded_error:
+            raise downloaded_error[0]
+        if upload_errors:
+            raise RuntimeError(f"Telegram upload failed for {upload_errors[0][0].name}")
+        if not queued:
+            raise RuntimeError("No downloaded media to upload")
+        push_log("  ✅ Download/upload pipeline completed", "ok")
+        return True, True
+    except Exception as exc:
+        push_log(f"  ❌ Telegram streaming error: {exc}", "error")
+        return topic_created, False
+
 # ─── Page crawlers ────────────────────────────────────────────────────────────
 
 def fetch_desihub_page(page, session) -> list:
@@ -1122,7 +1221,8 @@ def run_scraper(job):
             start_t = time.time()
             last_t = 0.0
             last_pct_milestone = -1
-            with open(dest, "wb") as f:
+            partial = dest.with_name(dest.name + ".part")
+            with open(partial, "wb") as f:
                 for chunk in resp.iter_content(chunk_size=1024 * 64):
                     if job["stop_flag"]:
                         raise InterruptedError("Stopped by user")
@@ -1139,18 +1239,21 @@ def run_scraper(job):
                         if pct // 25 > last_pct_milestone // 25 and pct < 100:
                             last_pct_milestone = pct
                             push_log(f"     ⏳ {dest.name}: {pct}% ({d_mb:.1f}/{t_mb:.1f} MB @ {spd:.1f} MB/s)", "download")
+            os.replace(partial, dest)
             push_progress("", 0, "")
             size_mb = dest.stat().st_size / (1024 * 1024)
             push_log(f"  ✅ Saved {dest.name} ({size_mb:.2f} MB)", "ok")
             return True
         except InterruptedError:
             push_progress("", 0, "")
+            dest.with_name(dest.name + ".part").unlink(missing_ok=True)
             if dest.exists():
                 dest.unlink()
             raise
         except Exception as exc:
             push_progress("", 0, "")
             push_log(f"  ❌ Failed {dest.name}: {exc}", "error")
+            dest.with_name(dest.name + ".part").unlink(missing_ok=True)
             if dest.exists():
                 dest.unlink()
             return False
@@ -1271,28 +1374,32 @@ def run_scraper(job):
                 post_root = out_dir / f"post-{len(job['done']) + 1}" if gid else out_dir
                 post_dir = post_root / dl.sanitize_filename(topic_title if album_id else title)
                 flags = job["want_image"], job["want_video"]
-                if site == "hotpic":
-                    dl.download_hotpic_album(info, post_dir, "hotpic", session, 30, *flags)
-                elif site in {"desihub", "desibabe"} or site in SHARED_POST_SITES or site == XMAAL_SITE:
-                    dl.process_desihub(url, post_root, session, 30, *flags, info=info)
-                elif site == "erome":
-                    dl.process_erome(url, post_root, session, 30, *flags, info=info)
-                elif site == "pornpics":
-                    dl.process_pornpics(url, post_root, session, 30, info=info)
-                elif site == "lovexhub":
-                    dl.process_lovexhub(url, post_root, session, 30, *flags, info=info)
-                elif site == "mmsbee":
-                    dl.process_mmsbee(url, post_root, session, 30, *flags, info=info)
+                def download_post():
+                    if site == "hotpic":
+                        dl.download_hotpic_album(info, post_dir, "hotpic", session, 30, *flags)
+                    elif site in {"desihub", "desibabe"} or site in SHARED_POST_SITES or site == XMAAL_SITE:
+                        dl.process_desihub(url, post_root, session, 30, *flags, info=info)
+                    elif site == "erome":
+                        dl.process_erome(url, post_root, session, 30, *flags, info=info)
+                    elif site == "pornpics":
+                        dl.process_pornpics(url, post_root, session, 30, info=info)
+                    elif site == "lovexhub":
+                        dl.process_lovexhub(url, post_root, session, 30, *flags, info=info)
+                    elif site == "mmsbee":
+                        dl.process_mmsbee(url, post_root, session, 30, *flags, info=info)
+                    else:
+                        dl.process_mmstown(url, post_root, session, 30, *flags, info=info)
+                if gid:
+                    _, upload_ok = tg_upload_post_streaming(
+                        post_dir, title, download_post, group_id=gid, album_id=album_id,
+                    )
+                    if not upload_ok:
+                        raise RuntimeError("Telegram upload did not complete")
                 else:
-                    dl.process_mmstown(url, post_root, session, 30, *flags, info=info)
+                    download_post()
                 if job["stop_flag"]:
                     return
                 if gid:
-                    if not post_dir.exists() or not any(path.is_file() for path in post_dir.iterdir()):
-                        raise RuntimeError("No downloaded media to upload")
-                    _, upload_ok = tg_upload_post(post_dir, title, group_id=gid, album_id=album_id)
-                    if not upload_ok:
-                        raise RuntimeError("Telegram upload did not complete")
                     shutil.rmtree(post_root, ignore_errors=True)
         except Exception as exc:
             push_log(f"  ❌ Scraper {job['id']}: {exc}", "error")

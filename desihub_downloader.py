@@ -93,17 +93,20 @@ def download_file(url: str, dest: Path, session: requests.Session, timeout: int,
         dest.parent.mkdir(parents=True, exist_ok=True)
         total = int(resp.headers.get("content-length", 0))
         downloaded = 0
-        with open(dest, "wb") as f:
+        partial = dest.with_name(dest.name + ".part")
+        with open(partial, "wb") as f:
             for chunk in resp.iter_content(chunk_size=1024 * 64):
                 f.write(chunk)
                 downloaded += len(chunk)
                 if total:
                     pct = downloaded * 100 // total
                     print(f"\r  Downloading {dest.name} … {pct}%", end="", flush=True)
+        os.replace(partial, dest)
         print(f"\r  [OK] Saved: {dest.name}            ")
         return True
     except Exception as exc:
         print(f"\n  [ERROR] Failed to download {url}: {exc}")
+        dest.with_name(dest.name + ".part").unlink(missing_ok=True)
         if dest.exists():
             dest.unlink()
         return False
