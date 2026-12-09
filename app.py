@@ -31,8 +31,29 @@ app      = Flask(__name__)
 BASE_DIR = Path(__file__).parent
 DEFAULT_OUT = str(BASE_DIR / "downloads")
 SEEN_FILE   = BASE_DIR / "seen_urls.json"
-TG_CFG_FILE = BASE_DIR / "tg_config.json"
-SESSION_FILE = str(BASE_DIR / "tg_session")
+# Keep Telegram credentials/session outside the checkout so rebuilds, pulls, or
+# replacing the project directory do not remove the authenticated account.
+_data_dir_value = os.environ.get(
+    "DESIHUB_DATA_DIR",
+    str(Path.home() / ".local" / "share" / "desihub-downloader"),
+)
+TG_DATA_DIR = Path(_data_dir_value).expanduser()
+try:
+    TG_DATA_DIR.mkdir(parents=True, exist_ok=True)
+except OSError:
+    TG_DATA_DIR = BASE_DIR
+TG_CFG_FILE = TG_DATA_DIR / "tg_config.json"
+SESSION_FILE = str(TG_DATA_DIR / "tg_session")
+
+# Migrate the old in-project files once for existing installations.
+for _name in ("tg_config.json", "tg_session.session", "tg_session.session-journal"):
+    _legacy = BASE_DIR / _name
+    _target = TG_DATA_DIR / _name
+    if _legacy.exists() and not _target.exists() and _legacy != _target:
+        try:
+            shutil.copy2(_legacy, _target)
+        except OSError:
+            pass
 
 # Telegram upload tuning
 TG_ALBUM_MAX     = 10     # Telegram media-group limit
