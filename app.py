@@ -356,23 +356,13 @@ async def _telegram_topic_exists(group_id: int, title: str, album_id: str = "") 
 
 
 async def _create_forum_topic(group_id: int, title: str, album_id: str = "") -> int | None:
-    """Create a numbered topic and return its first message ID."""
+    """Create a topic without an artificial numeric prefix or suffix."""
     from telethon.tl.functions.messages import CreateForumTopicRequest
 
     client, peer = await _forum_peer(group_id)
-    if group_id not in last_topic_number:
-        highest = 0
-        async for topic in _forum_topics(client, peer):
-            match = TOPIC_NUMBER_SUFFIX.search(topic.title) or TOPIC_NUMBER.match(topic.title)
-            if match:
-                highest = max(highest, int(match[1]))
-        last_topic_number[group_id] = highest
-    number = last_topic_number[group_id] + 1
-    suffix = f" · {number:03d}"
-    topic_title = telegram_topic_title(title, album_id, TOPIC_TITLE_LIMIT - len(suffix)) + suffix
+    topic_title = telegram_topic_title(title, album_id)
     request = CreateForumTopicRequest(peer=peer, title=topic_title, icon_color=0x6FB9F0)
     result = await _tg_scraper_call(lambda: client(request), "topic creation", publish=True)
-    last_topic_number[group_id] = number
     # The topic ID is the message ID of the first message in the topic
     for update in getattr(result, "updates", []):
         if hasattr(update, "id"):
@@ -382,6 +372,49 @@ async def _create_forum_topic(group_id: int, title: str, album_id: str = "") -> 
     return None
 
 VIDEO_EXTS = {".mp4", ".webm", ".mov", ".mkv", ".m4v", ".avi", ".ts"}
+
+
+async def _upload_big_file_resilient(client, path: Path, part_size_kb: int, progress, file_name: str):
+    """Upload a large file while retrying the exact part after Telegram flood waits.
+
+    Telethon's convenience uploader restarts the entire file when its request is
+    wrapped in a retry loop.  For non-Premium accounts that can repeatedly hit
+    SaveBigFilePart flood limits.  This keeps the file id and resumes the failed
+    part instead.
+    """
+    from telethon import helpers, utils
+    from telethon.tl import functions, types
+    from telethon.errors import FloodPremiumWaitError, FloodWaitError, SlowModeWaitError
+
+    async with helpers._FileStream(str(path)) as stream:
+        file_size = stream.file_size
+        part_size = int(part_size_kb * 1024)
+        part_count = (file_size + part_size - 1) // part_size
+        file_id = helpers.generate_random_long()
+        for part_index in range(part_count):
+            part = await helpers._maybe_await(stream.read(part_size))
+            if not isinstance(part, bytes):
+                raise TypeError("file stream returned non-bytes data")
+            request = functions.upload.SaveBigFilePartRequest(
+                file_id, part_index, part_count, part
+            )
+            for attempt in range(10):
+                try:
+                    if attempt == 0:
+                        await asyncio.sleep(0.15)
+                    ok = await client(request)
+                    if not ok:
+                        raise RuntimeError(f"Failed to upload file part {part_index + 1}")
+                    if progress:
+                        await helpers._maybe_await(progress(min(file_size, (part_index + 1) * part_size), file_size))
+                    break
+                except (FloodWaitError, FloodPremiumWaitError, SlowModeWaitError) as error:
+                    seconds = max(1, int(getattr(error, "seconds", 3))) + 1
+                    push_log(f"  ⏳ Telegram wait for {file_name} part {part_index + 1}/{part_count}: {seconds}s", "warn")
+                    await asyncio.sleep(seconds)
+            else:
+                raise RuntimeError(f"Telegram kept rate-limiting file part {part_index + 1}")
+    return types.InputFileBig(file_id, part_count, file_name)
 
 
 def _probe_video(path: Path):
@@ -547,11 +580,15 @@ async def _upload_topic_media(group_id, topic_msg_id, files, caption, photo_dir)
         return cb
 
     async def _upload(it):
+        path = it["path"]
+        progress = _progress_cb(path.name)
+        if path.stat().st_size > 10 * 1024 * 1024:
+            return await _upload_big_file_resilient(client, path, TG_PART_KB, progress, path.name)
         return await _tg_scraper_call(
             lambda: client.upload_file(
-                str(it["path"]), part_size_kb=TG_PART_KB,
-                progress_callback=_progress_cb(it["path"].name)),
-            it["path"].name,
+                str(path), part_size_kb=TG_PART_KB,
+                progress_callback=progress),
+            path.name,
         )
 
     async def _send_single(it, index):
