@@ -835,6 +835,10 @@ def fetch_xmaal_page(page, session) -> list:
         for link in soup.select("main article.vidvelo-card a.vidvelo-thumbnail-link[href]"):
             target = urlsplit(urljoin(response.url, link["href"]))
             if target.hostname in {"xmaal.in", "www.xmaal.in"} and target.path not in {"/", ""}:
+                # Episode cards belong to their series landing page; the
+                # landing-page scraper downloads all episodes into one topic.
+                if re.search(r"(?:-|/)(?:episode|ep)[-_]?\d+/?$", target.path, re.IGNORECASE):
+                    continue
                 posts[f"{base}{target.path.rstrip('/')}"] = None
         return list(posts)
     except (ValueError, OSError) as exc:

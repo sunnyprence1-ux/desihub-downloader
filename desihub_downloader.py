@@ -390,6 +390,44 @@ def scrape_desihub(url: str, session: requests.Session, timeout: int) -> dict:
             poster = player.get("poster")
             if poster:
                 gallery_imgs.append(urljoin(resp.url, poster))
+
+    if host == "xmaal.in":
+        # A series landing page links each episode (Episode 1, Episode 2, ...).
+        # Fetch those child pages and merge their media so one topic contains
+        # the complete series instead of only the landing page's first video.
+        episode_urls = []
+        for link in main.select('a[href]'):
+            label = " ".join(link.get_text(" ", strip=True).split())
+            if not re.search(r"\bepisode\b", label, re.IGNORECASE):
+                continue
+            episode = urljoin(resp.url, link.get("href", ""))
+            parsed = urlparse(episode)
+            if parsed.hostname in {"xmaal.in", "www.xmaal.in"}:
+                episode = episode.split("#", 1)[0].split("?", 1)[0]
+                if episode.rstrip("/") != resp.url.rstrip("/") and episode not in episode_urls:
+                    episode_urls.append(episode)
+        for episode in episode_urls:
+            try:
+                episode_resp = session.get(episode, headers=HEADERS, timeout=timeout)
+                episode_resp.raise_for_status()
+                episode_soup = BeautifulSoup(episode_resp.text, "html.parser")
+                episode_player = episode_soup.find("main") or episode_soup
+                player = episode_player.find("video")
+                if not player:
+                    continue
+                for tag in [player, *player.find_all("source")]:
+                    src = tag.get("src")
+                    if src and get_ext(src) in {".mp4", ".webm", ".mov"}:
+                        source = urljoin(episode_resp.url, src)
+                        if source not in videos:
+                            videos.append(source)
+                poster = player.get("poster")
+                if poster:
+                    poster_url = urljoin(episode_resp.url, poster)
+                    if poster_url not in gallery_imgs:
+                        gallery_imgs.append(poster_url)
+            except Exception as exc:
+                print(f"  [WARN] Could not read Xmaal episode {episode}: {exc}")
     return {
         "title": title,
         "og_image": og_img,
