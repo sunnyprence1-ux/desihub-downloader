@@ -300,7 +300,7 @@ def resolve_streamfile(url: str, session: requests.Session, timeout: int) -> tup
 
 SHARED_POST_HOSTS = {
     "goondesi.cc", "desiprime.com", "poonampandey.cc", "desisexmasala.co",
-    "mydesi.com.co", "thotdesi.nl",
+    "mydesi.com.co", "thotdesi.nl", "xmaal.in",
 }
 
 
@@ -366,7 +366,7 @@ def scrape_desihub(url: str, session: requests.Session, timeout: int) -> dict:
         if src and "video.downloaddirect.xyz" in src and src not in videos:
             videos.append(src)
 
-    if host in {"poonampandey.cc", "mydesi.com.co"}:
+    if host in {"poonampandey.cc", "mydesi.com.co", "xmaal.in"}:
         player = main.find("video")
         if player:
             for tag in [player, *player.find_all("source")]:

@@ -781,6 +781,29 @@ SHARED_POST_SITES = {
     "thotdesi": ("thotdesi.nl", "post"),
 }
 
+XMAAL_SITE = "xmaal"
+
+
+def fetch_xmaal_page(page, session) -> list:
+    """Return Xmaal video post URLs from its WordPress card listing."""
+    from bs4 import BeautifulSoup
+
+    base = "https://xmaal.in"
+    url = f"{base}/" if page == 1 else f"{base}/page/{page}/"
+    try:
+        response = session.get(url, timeout=20)
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        posts = {}
+        for link in soup.select("main article.vidvelo-card a.vidvelo-thumbnail-link[href]"):
+            target = urlsplit(urljoin(response.url, link["href"]))
+            if target.hostname in {"xmaal.in", "www.xmaal.in"} and target.path not in {"/", ""}:
+                posts[f"{base}{target.path.rstrip('/')}"] = None
+        return list(posts)
+    except (ValueError, OSError) as exc:
+        push_log(f"  ⚠ xmaal.in page {page}: {exc}", "warn")
+        return []
+
 
 def fetch_shared_post_page(site, page, session) -> list:
     from bs4 import BeautifulSoup
@@ -928,6 +951,10 @@ def crawl_pages(job, session) -> list:
                 u = fetch_shared_post_page(site, page, session)
                 push_log(f"  {SHARED_POST_SITES[site][0]} page {page}: {len(u)} posts", "info")
                 all_urls.extend(u)
+        if XMAAL_SITE in sites:
+            u = fetch_xmaal_page(page, session)
+            push_log(f"  xmaal.in page {page}: {len(u)} posts", "info")
+            all_urls.extend(u)
         if "erome" in sites:
             u = fetch_erome_page(page, session)
             push_log(f"  Erome page {page}: {len(u)} albums", "info")
@@ -1137,7 +1164,7 @@ def run_scraper(job):
             site = post_site(url)
             if site == "hotpic":
                 info = dl.scrape_hotpic_album(url, session, 30)
-            elif site in {"desihub", "desibabe"} or site in SHARED_POST_SITES:
+            elif site in {"desihub", "desibabe"} or site in SHARED_POST_SITES or site == XMAAL_SITE:
                 info = dl.scrape_desihub(url, session, 30)
             elif site == "erome":
                 info = dl.scrape_erome(url, session, 30)
@@ -1184,7 +1211,7 @@ def run_scraper(job):
                 flags = job["want_image"], job["want_video"]
                 if site == "hotpic":
                     dl.download_hotpic_album(info, post_dir, "hotpic", session, 30, *flags)
-                elif site in {"desihub", "desibabe"} or site in SHARED_POST_SITES:
+                elif site in {"desihub", "desibabe"} or site in SHARED_POST_SITES or site == XMAAL_SITE:
                     dl.process_desihub(url, post_root, session, 30, *flags, info=info)
                 elif site == "erome":
                     dl.process_erome(url, post_root, session, 30, *flags, info=info)
@@ -1233,6 +1260,8 @@ def run_scraper(job):
                         break
                     if site == "hotpic":
                         fetched = fetch_hotpic_page(1, session)
+                    elif site == XMAAL_SITE:
+                        fetched = fetch_xmaal_page(1, session)
                     elif site in SHARED_POST_SITES:
                         fetched = fetch_shared_post_page(site, 1, session)
                     elif site == "erome":
@@ -1329,6 +1358,7 @@ def run_scraper(job):
 SITE_DOMAINS = {
     "desihub": "desihub.sh", "desibabe": "desibabe.co", "mmsbee": "mmsbee42.autos",
     "dropmms": "dropmms.com", "mmstown": "mmstown.com", "lovexhub": "lovexhub.in", "pornpics": "pornpics.com", "erome": "erome.com",
+    "xmaal": "xmaal.in",
     **{site: host for site, (host, _) in SHARED_POST_SITES.items()},
 }
 
@@ -1372,7 +1402,7 @@ def run_job(job):
 def api_start():
     global next_job_id
     data = request.json or {}
-    sites = list(dict.fromkeys(data.get("sites", [site for site in SITE_DOMAINS if site not in {"lovexhub", "pornpics", "erome"} and site not in SHARED_POST_SITES])))
+    sites = list(dict.fromkeys(data.get("sites", [site for site in SITE_DOMAINS if site not in {"lovexhub", "pornpics", "erome", XMAAL_SITE} and site not in SHARED_POST_SITES])))
     if not sites or set(sites) - (set(SITE_DOMAINS) | {"hotpic"}):
         return jsonify(error="Select valid scraper sites"), 400
     pornpics_topic = str(data.get("pornpics_topic", "")).strip().strip("/").lower()
@@ -1872,6 +1902,7 @@ summary{min-height:44px;padding:10px 0;font-weight:600;cursor:pointer}
         <label class="scb"><input type="checkbox" id="chkMasala"> DesiSexMasala</label>
         <label class="scb"><input type="checkbox" id="chkMyDesi"> MyDesi</label>
         <label class="scb"><input type="checkbox" id="chkThot"> ThotDesi</label>
+        <label class="scb"><input type="checkbox" id="chkXmaal"> Xmaal</label>
         </div>
         <div id="pornpicsSettings" class="destination-row" hidden>
           <div>
@@ -2297,7 +2328,7 @@ $('runForm').addEventListener('submit', event => {
 syncScraperFields();
 
 async function startScraper() {
-  const sources = {chkD:'desihub', chkM:'mmstown', chkB:'mmsbee', chkR:'dropmms', chkE:'desibabe', chkH:'hotpic', chkL:'lovexhub', chkP:'pornpics', chkErome:'erome', chkGoon:'goondesi', chkPrime:'desiprime', chkPoonam:'poonampandey', chkMasala:'desisexmasala', chkMyDesi:'mydesi', chkThot:'thotdesi'};
+  const sources = {chkD:'desihub', chkM:'mmstown', chkB:'mmsbee', chkR:'dropmms', chkE:'desibabe', chkH:'hotpic', chkL:'lovexhub', chkP:'pornpics', chkErome:'erome', chkGoon:'goondesi', chkPrime:'desiprime', chkPoonam:'poonampandey', chkMasala:'desisexmasala', chkMyDesi:'mydesi', chkThot:'thotdesi', chkXmaal:'xmaal'};
   const sites = Object.keys(sources).filter(id => $(id).checked).map(id => sources[id]);
   const auto = $('chkAuto').checked;
   const from = +$('fromP').value;
@@ -2516,7 +2547,7 @@ async function loadGroups() {
   renderSiteGroups(groups, sg.groups||{});
 }
 
-const SITE_LABELS = {desihub:'desihub.sh', mmstown:'mmstown.com', mmsbee:'mmsbee42.autos', dropmms:'dropmms.com', desibabe:'desibabe.co', hotpic:'HotPic albums', lovexhub:'LoveXHub', pornpics:'PornPics', erome:'Erome', goondesi:'GoonDesi', desiprime:'DesiPrime', poonampandey:'Poonam Pandey', desisexmasala:'DesiSexMasala', mydesi:'MyDesi', thotdesi:'ThotDesi'};
+const SITE_LABELS = {desihub:'desihub.sh', mmstown:'mmstown.com', mmsbee:'mmsbee42.autos', dropmms:'dropmms.com', desibabe:'desibabe.co', hotpic:'HotPic albums', lovexhub:'LoveXHub', pornpics:'PornPics', erome:'Erome', goondesi:'GoonDesi', desiprime:'DesiPrime', poonampandey:'Poonam Pandey', desisexmasala:'DesiSexMasala', mydesi:'MyDesi', thotdesi:'ThotDesi', xmaal:'Xmaal'};
 function renderSiteGroups(groups, saved) {
   const box = $('siteGroupList');
   if (!box) return;
