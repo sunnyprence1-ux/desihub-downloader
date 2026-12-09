@@ -329,6 +329,20 @@ def scrape_desihub(url: str, session: requests.Session, timeout: int) -> dict:
     raw_title = title_tag.get_text(" ", strip=True) if title_tag else "unknown"
     title = re.sub(r"\s*\|\s*(?:Desihub|Desi Babe|Goon Desi)\s*$", "", raw_title, flags=re.IGNORECASE).strip()
 
+    if host == "xmaal.in":
+        # Xmaal exposes the cast and platform as taxonomy links on each post.
+        # Use them to create the requested searchable topic format:
+        # "Actress 1 Actress 2 Series Platform (Platform)".
+        cast = []
+        for link in soup.select('main a[href*="/model/"]'):
+            name = " ".join(link.get_text(" ", strip=True).split())
+            if name and name not in cast:
+                cast.append(name)
+        platform_link = soup.select_one('main a[href*="/video_platform/"]')
+        platform = " ".join(platform_link.get_text(" ", strip=True).split()) if platform_link else ""
+        if cast and platform:
+            title = f"{' '.join(cast)} {title} {platform} ({platform})"
+
     if host == "desiprime.com":
         return scrape_desiprime_player(soup, resp.url, title)
 
